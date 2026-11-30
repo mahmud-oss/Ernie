@@ -1,6 +1,7 @@
 package com.example.todo
 
 import android.app.Application
+import android.content.Context
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -12,26 +13,63 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
-enum class Phase(val label: String, val minutes: Long) {
-    Focus("Focus", 25),
-    ShortBreak("Short break", 5),
-    LongBreak("Long break", 15);
+enum class Phase(val label: String) {
+    Focus("Focus"),
+    ShortBreak("Short break"),
+    LongBreak("Long break"),
+}
 
-    val millis: Long get() = minutes * 60_000
+/** User-chosen lengths, in minutes. Persisted so they survive a restart. */
+data class TimerSettings(
+    val focusMin: Int = 25,
+    val shortBreakMin: Int = 5,
+    val longBreakMin: Int = 15,
+    val sessionsBeforeLongBreak: Int = 4,
+) {
+    fun minutesFor(phase: Phase): Int = when (phase) {
+        Phase.Focus -> focusMin
+        Phase.ShortBreak -> shortBreakMin
+        Phase.LongBreak -> longBreakMin
+    }
+
+    fun millisFor(phase: Phase): Long = minutesFor(phase) * 60_000L
+
+    /** Keeps hand-entered values inside ranges the timer can actually honour. */
+    fun sanitised() = TimerSettings(
+        focusMin = focusMin.coerceIn(MIN_MINUTES, MAX_MINUTES),
+        shortBreakMin = shortBreakMin.coerceIn(MIN_MINUTES, MAX_MINUTES),
+        longBreakMin = longBreakMin.coerceIn(MIN_MINUTES, MAX_MINUTES),
+        sessionsBeforeLongBreak = sessionsBeforeLongBreak.coerceIn(MIN_SESSIONS, MAX_SESSIONS),
+    )
+
+    companion object {
+        const val MIN_MINUTES = 1
+        const val MAX_MINUTES = 120
+        const val MIN_SESSIONS = 2
+        const val MAX_SESSIONS = 8
+    }
 }
 
 data class TimerState(
     val phase: Phase = Phase.Focus,
-    val remainingMs: Long = Phase.Focus.millis,
+    val remainingMs: Long = 0,
+    /** Length of the current phase, captured when it started. */
+    val totalMs: Long = 0,
     val running: Boolean = false,
     val completedFocus: Int = 0,
 )
 
-/** Every Nth focus session is followed by a long break. */
-private const val SESSIONS_BEFORE_LONG_BREAK = 4
-
 class PomodoroViewModel(private val app: Application) : AndroidViewModel(app) {
-    private val _state = MutableStateFlow(TimerState())
+    private val prefs = app.getSharedPreferences("pomodoro", Context.MODE_PRIVATE)
+
+    private val _settings = MutableStateFlow(loadSettings())
+    val settings: StateFlow<TimerSettings> = _settings.asStateFlow()
+
+    private val _state = MutableStateFlow(
+        _settings.value.let {
+            TimerState(remainingMs = it.millisFor(Phase.Focus), totalMs = it.millisFor(Phase.Focus))
+        },
+    )
     val state: StateFlow<TimerState> = _state.asStateFlow()
 
     // The countdown is derived from a fixed end time, so it stays correct
@@ -71,18 +109,54 @@ class PomodoroViewModel(private val app: Application) : AndroidViewModel(app) {
 
     fun reset() {
         stop()
-        _state.update { it.copy(running = false, remainingMs = it.phase.millis) }
+        _state.update {
+            val total = _settings.value.millisFor(it.phase)
+            it.copy(running = false, remainingMs = total, totalMs = total)
+        }
     }
 
     fun select(phase: Phase) {
         stop()
-        _state.update { it.copy(phase = phase, remainingMs = phase.millis, running = false) }
+        val total = _settings.value.millisFor(phase)
+        _state.update { it.copy(phase = phase, remainingMs = total, totalMs = total, running = false) }
+    }
+
+    /** Moves to the next phase in Focus -> Short break -> Long break order. */
+    fun cycle() {
+        val entries = Phase.entries
+        select(entries[(_state.value.phase.ordinal + 1) % entries.size])
     }
 
     fun skip() {
         stop()
         advance(countFocus = false)
     }
+
+    fun updateSettings(new: TimerSettings) {
+        val clean = new.sanitised()
+        _settings.value = clean
+        prefs.edit()
+            .putInt(KEY_FOCUS, clean.focusMin)
+            .putInt(KEY_SHORT, clean.shortBreakMin)
+            .putInt(KEY_LONG, clean.longBreakMin)
+            .putInt(KEY_SESSIONS, clean.sessionsBeforeLongBreak)
+            .apply()
+        // A running countdown keeps its original length; an idle one picks up
+        // the new duration straight away so the change is visible.
+        if (!_state.value.running) {
+            _state.update {
+                val total = clean.millisFor(it.phase)
+                it.copy(remainingMs = total, totalMs = total)
+            }
+        }
+    }
+
+    private fun loadSettings() = TimerSettings(
+        focusMin = prefs.getInt(KEY_FOCUS, 25),
+        shortBreakMin = prefs.getInt(KEY_SHORT, 5),
+        longBreakMin = prefs.getInt(KEY_LONG, 15),
+        sessionsBeforeLongBreak = prefs.getInt(KEY_SESSIONS, 4),
+    ).sanitised()
 
     private fun stop() {
         ticker?.cancel()
@@ -91,15 +165,31 @@ class PomodoroViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     private fun advance(countFocus: Boolean) {
+        val config = _settings.value
         _state.update { s ->
-            val done = if (countFocus && s.phase == Phase.Focus) s.completedFocus + 1 else s.completedFocus
+            val done =
+                if (countFocus && s.phase == Phase.Focus) s.completedFocus + 1 else s.completedFocus
             val next = when (s.phase) {
                 Phase.Focus ->
-                    if (done > 0 && done % SESSIONS_BEFORE_LONG_BREAK == 0) Phase.LongBreak
+                    if (done > 0 && done % config.sessionsBeforeLongBreak == 0) Phase.LongBreak
                     else Phase.ShortBreak
                 else -> Phase.Focus
             }
-            TimerState(phase = next, remainingMs = next.millis, running = false, completedFocus = done)
+            val total = config.millisFor(next)
+            TimerState(
+                phase = next,
+                remainingMs = total,
+                totalMs = total,
+                running = false,
+                completedFocus = done,
+            )
         }
+    }
+
+    private companion object {
+        const val KEY_FOCUS = "focusMin"
+        const val KEY_SHORT = "shortBreakMin"
+        const val KEY_LONG = "longBreakMin"
+        const val KEY_SESSIONS = "sessionsBeforeLongBreak"
     }
 }
