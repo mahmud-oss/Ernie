@@ -1,7 +1,6 @@
 package com.example.todo.ui
 
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -25,13 +24,15 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -202,6 +203,7 @@ private fun SectionHeader(text: String) {
     )
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AddTaskField(onAdd: (title: String, daily: Boolean) -> Unit) {
     var text by rememberSaveable { mutableStateOf("") }
@@ -209,13 +211,38 @@ private fun AddTaskField(onAdd: (title: String, daily: Boolean) -> Unit) {
     val submit = {
         onAdd(text, daily)
         text = ""
+        // Always fall back to the one-off mode, so the next to-do can never
+        // become a repeating one by accident.
+        daily = false
     }
     Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+            SegmentedButton(
+                selected = !daily,
+                onClick = { daily = false },
+                shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                label = { Text("Just this day") },
+            )
+            SegmentedButton(
+                selected = daily,
+                onClick = { daily = true },
+                shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                label = { Text("Every day") },
+            )
+        }
         OutlinedTextField(
             value = text,
             onValueChange = { text = it },
-            modifier = Modifier.fillMaxWidth(),
-            placeholder = { Text(if (daily) "Add a daily to-do" else "Add a to-do for this day") },
+            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+            label = {
+                Text(if (daily) "New to-do, repeats every day" else "New to-do, just this day")
+            },
+            placeholder = { Text("What needs doing?") },
+            leadingIcon = if (daily) {
+                { Icon(Icons.Filled.Repeat, contentDescription = null) }
+            } else {
+                null
+            },
             singleLine = true,
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
             keyboardActions = KeyboardActions(onDone = { submit() }),
@@ -225,14 +252,6 @@ private fun AddTaskField(onAdd: (title: String, daily: Boolean) -> Unit) {
                 }
             },
         )
-        Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(
-                selected = daily,
-                onClick = { daily = !daily },
-                label = { Text("Repeat every day") },
-                leadingIcon = { Icon(Icons.Filled.Repeat, contentDescription = null) },
-            )
-        }
     }
 }
 
