@@ -5,8 +5,13 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,18 +21,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -43,11 +44,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -55,6 +62,33 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.todo.Phase
 import com.example.todo.PomodoroViewModel
 import com.example.todo.TimerSettings
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+/** How far a horizontal drag must travel before it counts as a phase swipe. */
+private val SWIPE_THRESHOLD = 48.dp
+
+/** Days shown in the focus strip; one square each, sized to fit without scrolling. */
+private const val HEATMAP_DAYS = 30
+
+private val HEATMAP_SHAPE = RoundedCornerShape(2.dp)
+
+private val heatmapDateFormat: DateTimeFormatter
+    get() = DateTimeFormatter.ofPattern("EEE, d MMM", Locale.getDefault())
+
+/**
+ * Fixed greens rather than theme colours: the point of a contribution graph is
+ * that darker always means more, independent of the surrounding palette.
+ */
+@Composable
+private fun heatColor(count: Int): Color = when {
+    count <= 0 -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.15f)
+    count <= 2 -> Color(0xFF9BE9A8)
+    count <= 4 -> Color(0xFF40C463)
+    count <= 6 -> Color(0xFF30A14E)
+    else -> Color(0xFF216E39)
+}
 
 /** Each phase gets its own ring colour so the mode is readable at a glance. */
 @Composable
@@ -69,6 +103,7 @@ private fun ringColor(phase: Phase): Color = when (phase) {
 fun TimerScreen(vm: PomodoroViewModel) {
     val state by vm.state.collectAsStateWithLifecycle()
     val config by vm.settings.collectAsStateWithLifecycle()
+    val history by vm.history.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var editingSettings by remember { mutableStateOf(false) }
 
@@ -118,45 +153,24 @@ fun TimerScreen(vm: PomodoroViewModel) {
         Column(
             Modifier.padding(padding).fillMaxSize().padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(32.dp, Alignment.CenterVertically),
+            verticalArrangement = Arrangement.spacedBy(24.dp, Alignment.CenterVertically),
         ) {
             PhaseDial(
                 phase = state.phase,
                 clock = clock,
                 progress = progress,
                 minutes = config.minutesFor(state.phase),
+                running = state.running,
                 dotsFilled = inCycle,
                 dotsTotal = cycleLength,
-                // Cycling restarts the countdown, so it is only offered while idle.
-                onCycle = if (state.running) null else vm::cycle,
+                onToggle = { if (state.running) vm.pause() else onStart() },
+                onReset = vm::reset,
+                onSwipe = { forward -> vm.cycle(forward) },
             )
 
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(24.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconButton(onClick = vm::reset) {
-                    Icon(Icons.Filled.Refresh, contentDescription = "Reset")
-                }
-                FilledIconButton(
-                    onClick = { if (state.running) vm.pause() else onStart() },
-                    modifier = Modifier.size(72.dp),
-                ) {
-                    Icon(
-                        if (state.running) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                        contentDescription = if (state.running) "Pause" else "Start",
-                        modifier = Modifier.size(36.dp),
-                    )
-                }
-                IconButton(onClick = vm::skip) {
-                    Icon(Icons.Filled.SkipNext, contentDescription = "Skip to next phase")
-                }
-            }
+            GestureHint(running = state.running)
 
-            Text(
-                "Focus sessions completed: ${state.completedFocus}",
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            FocusHeatmap(history = history)
         }
     }
 
@@ -173,24 +187,61 @@ fun TimerScreen(vm: PomodoroViewModel) {
 }
 
 /**
- * The whole timer in one ring: phase name, countdown, and progress towards the
- * next long break. [onCycle] being null means phase switching is unavailable.
+ * The whole timer in one ring, driven entirely by gestures: tap to start or
+ * pause, long-press to reset, swipe sideways to change phase. Swipes are
+ * ignored while running so a stray one can't discard a live session.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PhaseDial(
     phase: Phase,
     clock: String,
     progress: Float,
     minutes: Int,
+    running: Boolean,
     dotsFilled: Int,
     dotsTotal: Int,
-    onCycle: (() -> Unit)?,
+    onToggle: () -> Unit,
+    onReset: () -> Unit,
+    onSwipe: (forward: Boolean) -> Unit,
 ) {
     val accent = ringColor(phase)
-    Box(contentAlignment = Alignment.Center) {
+    // Swipe is the only control without a touch equivalent for screen readers,
+    // so it is also exposed as explicit accessibility actions.
+    val swipeActions = if (running) emptyList() else listOf(
+        CustomAccessibilityAction("Next phase") { onSwipe(true); true },
+        CustomAccessibilityAction("Previous phase") { onSwipe(false); true },
+    )
+
+    Box(
+        modifier = Modifier
+            .size(280.dp)
+            .clip(CircleShape)
+            .combinedClickable(
+                onClick = onToggle,
+                onLongClick = onReset,
+                onClickLabel = if (running) "Pause timer" else "Start timer",
+                onLongClickLabel = "Reset timer",
+            )
+            .pointerInput(running) {
+                if (running) return@pointerInput
+                val threshold = SWIPE_THRESHOLD.toPx()
+                var travelled = 0f
+                detectHorizontalDragGestures(
+                    onDragStart = { travelled = 0f },
+                    onDragEnd = {
+                        if (travelled <= -threshold) onSwipe(true)
+                        else if (travelled >= threshold) onSwipe(false)
+                    },
+                    onHorizontalDrag = { _, delta -> travelled += delta },
+                )
+            }
+            .semantics { customActions = swipeActions },
+        contentAlignment = Alignment.Center,
+    ) {
         CircularProgressIndicator(
             progress = { progress },
-            modifier = Modifier.size(280.dp),
+            modifier = Modifier.fillMaxSize(),
             strokeWidth = 10.dp,
             color = accent,
             trackColor = accent.copy(alpha = 0.18f),
@@ -204,14 +255,10 @@ private fun PhaseDial(
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.SemiBold,
                 color = accent,
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .then(if (onCycle != null) Modifier.clickable(onClick = onCycle) else Modifier)
-                    .padding(horizontal = 14.dp, vertical = 6.dp),
             )
             Text(clock, fontSize = 64.sp, style = MaterialTheme.typography.displayMedium)
             Text(
-                text = if (onCycle != null) "$minutes min · tap to change" else "$minutes min",
+                text = "$minutes min",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -232,6 +279,69 @@ private fun PhaseDial(
                 }
             }
         }
+    }
+}
+
+/** Spells the gestures out while idle, then recedes once the timer is running. */
+@Composable
+private fun GestureHint(running: Boolean) {
+    val alpha by animateFloatAsState(if (running) 0.4f else 1f, label = "hintAlpha")
+    Text(
+        text = if (running) {
+            "Tap to pause"
+        } else {
+            "Tap to start · swipe to change phase · hold to reset"
+        },
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        textAlign = TextAlign.Center,
+        modifier = Modifier.alpha(alpha),
+    )
+}
+
+/**
+ * One square per day for the recent past, oldest on the left and today on the
+ * right, outlined. Tapping a square reports that day.
+ */
+@Composable
+private fun FocusHeatmap(history: Map<Long, Int>) {
+    val today = remember { LocalDate.now() }
+    val days = remember(today) {
+        (HEATMAP_DAYS - 1 downTo 0).map { today.minusDays(it.toLong()) }
+    }
+    var selected by remember { mutableStateOf<LocalDate?>(null) }
+    val total = days.sumOf { history[it.toEpochDay()] ?: 0 }
+    val outline = MaterialTheme.colorScheme.onSurface
+
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+            days.forEach { date ->
+                val count = history[date.toEpochDay()] ?: 0
+                Box(
+                    Modifier
+                        .size(8.dp)
+                        .clip(HEATMAP_SHAPE)
+                        .background(heatColor(count))
+                        .then(
+                            if (date == today) Modifier.border(1.dp, outline, HEATMAP_SHAPE)
+                            else Modifier,
+                        )
+                        .clickable { selected = date },
+                )
+            }
+        }
+
+        val caption = selected?.let {
+            val n = history[it.toEpochDay()] ?: 0
+            "${it.format(heatmapDateFormat)} · $n ${if (n == 1) "session" else "sessions"}"
+        } ?: "$total focus sessions in the last $HEATMAP_DAYS days"
+
+        Text(
+            text = caption,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 8.dp),
+        )
     }
 }
 
@@ -298,8 +408,8 @@ private fun StepperRow(
         Text(
             text = "$value",
             style = MaterialTheme.typography.titleMedium,
+            textAlign = TextAlign.Center,
             modifier = Modifier.size(width = 32.dp, height = 24.dp),
-            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
         )
         IconButton(onClick = { onChange(value + 1) }, enabled = value < range.last) {
             Icon(Icons.Filled.Add, contentDescription = "Increase $label")

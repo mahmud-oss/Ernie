@@ -5,13 +5,18 @@ import android.content.Context
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.todo.data.AppDatabase
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.time.LocalDate
 
 enum class Phase(val label: String) {
     Focus("Focus"),
@@ -61,9 +66,16 @@ data class TimerState(
 
 class PomodoroViewModel(private val app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("pomodoro", Context.MODE_PRIVATE)
+    private val focusDao = AppDatabase.get(app).focusDao()
 
     private val _settings = MutableStateFlow(loadSettings())
     val settings: StateFlow<TimerSettings> = _settings.asStateFlow()
+
+    /** Finished focus sessions per epoch day, for the heat map. */
+    val history: StateFlow<Map<Long, Int>> =
+        focusDao.observeSince(LocalDate.now().minusDays(HISTORY_DAYS).toEpochDay())
+            .map { days -> days.associate { it.date to it.count } }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
 
     private val _state = MutableStateFlow(
         _settings.value.let {
@@ -88,6 +100,9 @@ class PomodoroViewModel(private val app: Application) : AndroidViewModel(app) {
                 val left = endAt - SystemClock.elapsedRealtime()
                 if (left <= 0) {
                     // The alarm posts the "time's up" notification; just move on.
+                    if (_state.value.phase == Phase.Focus) {
+                        focusDao.increment(LocalDate.now().toEpochDay())
+                    }
                     advance(countFocus = true)
                     break
                 }
@@ -121,10 +136,15 @@ class PomodoroViewModel(private val app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(phase = phase, remainingMs = total, totalMs = total, running = false) }
     }
 
-    /** Moves to the next phase in Focus -> Short break -> Long break order. */
-    fun cycle() {
+    /**
+     * Steps through Focus -> Short break -> Long break, wrapping at either end.
+     * Ignored while running, so a stray swipe can't discard a live session.
+     */
+    fun cycle(forward: Boolean = true) {
+        if (_state.value.running) return
         val entries = Phase.entries
-        select(entries[(_state.value.phase.ordinal + 1) % entries.size])
+        val step = if (forward) 1 else entries.size - 1
+        select(entries[(_state.value.phase.ordinal + step) % entries.size])
     }
 
     fun skip() {
@@ -187,6 +207,8 @@ class PomodoroViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     private companion object {
+        /** Matches the span of squares the timer screen draws. */
+        const val HISTORY_DAYS = 30L
         const val KEY_FOCUS = "focusMin"
         const val KEY_SHORT = "shortBreakMin"
         const val KEY_LONG = "longBreakMin"
